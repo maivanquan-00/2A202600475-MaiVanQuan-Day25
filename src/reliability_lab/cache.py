@@ -41,6 +41,29 @@ class CacheEntry:
     metadata: dict[str, str]
 
 
+def _normalize_text(text: str) -> str:
+    tokens = re.findall(r"[a-z0-9]+", text.lower())
+    return " ".join(tokens)
+
+
+def _tokenize(text: str) -> list[str]:
+    return re.findall(r"[a-z0-9]+", text.lower())
+
+
+def _char_ngrams(text: str, n: int = 3) -> set[str]:
+    compact = re.sub(r"\s+", "", _normalize_text(text))
+    if len(compact) < n:
+        return {compact} if compact else set()
+    return {compact[index : index + n] for index in range(len(compact) - n + 1)}
+
+
+def _is_high_risk(metadata: dict[str, str] | None) -> bool:
+    if not metadata:
+        return False
+    risk = metadata.get("expected_risk", "").strip().lower()
+    return risk in {"privacy", "high", "sensitive"}
+
+
 class ResponseCache:
     """Simple in-memory cache skeleton.
 
@@ -55,33 +78,57 @@ class ResponseCache:
         self._entries: list[CacheEntry] = []
 
     def get(self, query: str) -> tuple[str | None, float]:
+        if _is_uncacheable(query):
+            return None, 0.0
+
         best_value: str | None = None
         best_score = 0.0
         now = time.time()
         self._entries = [e for e in self._entries if now - e.created_at <= self.ttl_seconds]
         for entry in self._entries:
             score = self.similarity(query, entry.key)
+            if score < self.similarity_threshold:
+                continue
+            if _looks_like_false_hit(query, entry.key):
+                continue
             if score > best_score:
                 best_score = score
                 best_value = entry.value
-        if best_score >= self.similarity_threshold:
+        if best_value is not None:
             return best_value, best_score
         return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
+        if _is_uncacheable(query) or _is_high_risk(metadata):
+            return
         self._entries.append(CacheEntry(query, value, time.time(), metadata or {}))
 
     @staticmethod
     def similarity(a: str, b: str) -> float:
-        """Very small baseline similarity using token overlap.
-
-        TODO(student): Improve with embeddings or a deterministic vectorizer.
-        """
-        left = set(a.lower().split())
-        right = set(b.lower().split())
-        if not left or not right:
+        """Deterministic text similarity using token and character overlap."""
+        norm_a = _normalize_text(a)
+        norm_b = _normalize_text(b)
+        if not norm_a or not norm_b:
             return 0.0
-        return len(left & right) / len(left | right)
+
+        if norm_a == norm_b:
+            return 1.0
+
+        left_tokens = set(_tokenize(a))
+        right_tokens = set(_tokenize(b))
+        if not left_tokens or not right_tokens:
+            return 0.0
+
+        token_score = len(left_tokens & right_tokens) / len(left_tokens | right_tokens)
+
+        left_ngrams = _char_ngrams(a)
+        right_ngrams = _char_ngrams(b)
+        if left_ngrams and right_ngrams:
+            ngram_score = (2 * len(left_ngrams & right_ngrams)) / (len(left_ngrams) + len(right_ngrams))
+        else:
+            ngram_score = 0.0
+
+        return max(token_score, (0.65 * token_score) + (0.35 * ngram_score))
 
 
 # ---------------------------------------------------------------------------
@@ -146,7 +193,43 @@ class SharedRedisCache:
         7. Before returning a match, check _looks_like_false_hit(); if true,
            append to self.false_hit_log and return (None, best_score)
         """
-        return None, 0.0
+        if _is_uncacheable(query):
+            return None, 0.0
+
+        exact_key = f"{self.prefix}{self._query_hash(query)}"
+        try:
+            exact_response = self._redis.hget(exact_key, "response")
+        except Exception:
+            exact_response = None
+        if exact_response is not None:
+            return exact_response, 1.0
+
+        best_value: str | None = None
+        best_score = 0.0
+        try:
+            for key in self._redis.scan_iter(f"{self.prefix}*"):
+                cached_query = self._redis.hget(key, "query")
+                cached_response = self._redis.hget(key, "response")
+                if not cached_query or cached_response is None:
+                    continue
+
+                score = ResponseCache.similarity(query, cached_query)
+                if score < self.similarity_threshold:
+                    continue
+                if _looks_like_false_hit(query, cached_query):
+                    self.false_hit_log.append(
+                        {"query": query, "cached_query": cached_query, "score": score, "key": key}
+                    )
+                    continue
+                if score > best_score:
+                    best_score = score
+                    best_value = cached_response
+        except Exception:
+            return None, 0.0
+
+        if best_value is not None:
+            return best_value, best_score
+        return None, best_score
 
     def set(self, query: str, value: str, metadata: dict[str, str] | None = None) -> None:
         """Store a response in Redis with TTL.
@@ -157,7 +240,11 @@ class SharedRedisCache:
         3. self._redis.hset(key, mapping={"query": query, "response": value})
         4. self._redis.expire(key, self.ttl_seconds)
         """
-        pass
+        if _is_uncacheable(query) or _is_high_risk(metadata):
+            return
+        key = f"{self.prefix}{self._query_hash(query)}"
+        self._redis.hset(key, mapping={"query": query, "response": value})
+        self._redis.expire(key, self.ttl_seconds)
 
     def flush(self) -> None:
         """Remove all entries with this cache prefix (for testing)."""

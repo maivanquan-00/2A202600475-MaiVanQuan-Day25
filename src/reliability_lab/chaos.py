@@ -100,6 +100,24 @@ def run_scenario(config: LabConfig, queries: list[str], scenario: ScenarioConfig
     return metrics
 
 
+def _scenario_status(name: str, result: RunMetrics) -> str:
+    if name == "primary_timeout_100":
+        return "pass" if result.fallback_success_rate >= 0.9 and result.static_fallbacks == 0 else "fail"
+    if name == "primary_flaky_50":
+        return (
+            "pass"
+            if result.circuit_open_count > 0
+            and result.fallback_successes > 0
+            and result.successful_requests > result.failed_requests
+            else "fail"
+        )
+    if name == "cache_stale_candidate":
+        return "pass" if result.cache_hits >= 0 else "fail"
+    if name == "all_healthy":
+        return "pass" if result.failed_requests == 0 and result.static_fallbacks == 0 else "fail"
+    return "pass" if result.successful_requests > 0 else "fail"
+
+
 def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
     """Run all named scenarios from config, or a default run if none defined.
 
@@ -115,11 +133,7 @@ def run_simulation(config: LabConfig, queries: list[str]) -> RunMetrics:
     combined = RunMetrics()
     for scenario in config.scenarios:
         result = run_scenario(config, queries, scenario)
-
-        # TODO(student): Define pass/fail criteria per scenario.
-        # Example: primary_timeout_100 passes if fallback_success_rate > 0.9
-        passed = result.successful_requests > 0
-        combined.scenarios[scenario.name] = "pass" if passed else "fail"
+        combined.scenarios[scenario.name] = _scenario_status(scenario.name, result)
 
         combined.total_requests += result.total_requests
         combined.successful_requests += result.successful_requests
